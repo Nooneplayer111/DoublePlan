@@ -1,0 +1,43 @@
+# Java
+*.class
+hs_err_pid*
+replay_pid*
+
+# Maven
+target/
+
+# Gradle
+.gradle/
+build/
+
+# Android
+local.properties
+*.apk
+*.ap_
+*.aab
+*.dex
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+output-metadata.json
+
+# IDE
+.idea/
+
+# Secrets and machine-local config
+.env
+.env.*
+*.jks
+*.keystore
+*.pem
+*.p12
+application-local.properties
+application-local.yml
+secrets.properties
+
+# OS / logs
+.DS_Store
+Thumbs.db
+*.log
+*.hprof
