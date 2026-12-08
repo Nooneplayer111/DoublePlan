@@ -5,6 +5,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import app.doublepan.reminder.ReminderScheduler
+import app.doublepan.reminder.sameInstant
 import java.io.IOException
 import java.time.Instant
 import java.util.UUID
@@ -74,6 +76,10 @@ class Repository(context: Context) {
                     // The token is dropped on this phone either way.
                 }
             }
+            val userId = session.userId
+            if (userId != null) {
+                ReminderScheduler(app).cancelAll(userId)
+            }
             sessionStore.clearAuth()
         }
     }
@@ -125,6 +131,36 @@ class Repository(context: Context) {
                     completedAt = completedAt,
                     updatedAt = nextStamp(current.updatedAt),
                     dirty = true,
+                ),
+            )
+            syncLocked()
+        }
+    }
+
+    suspend fun setReminder(id: String, remindAt: String?): String? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val userId = sessionStore.read().userId ?: throw AuthExpired()
+            val current = local.findTodo(id) ?: return@withLock null
+            if (current.deleted || current.completedAt != null) {
+                return@withLock null
+            }
+            val normalized = if (remindAt == null) {
+                null
+            } else {
+                val parsed = parseInstant(remindAt) ?: throw IllegalArgumentException("提醒时间无法使用。")
+                parsed.toString()
+            }
+            local.upsertTodo(
+                userId,
+                current.copy(
+                    remindAt = normalized,
+                    updatedAt = nextStamp(current.updatedAt),
+                    dirty = true,
+                    notifiedRemindAt = if (sameInstant(current.remindAt, normalized)) {
+                        current.notifiedRemindAt
+                    } else {
+                        null
+                    },
                 ),
             )
             syncLocked()
@@ -220,19 +256,25 @@ class Repository(context: Context) {
         val session = sessionStore.read()
         val token = session.token ?: throw AuthExpired()
         val userId = session.userId ?: throw AuthExpired()
-        return try {
+        try {
             api.registerDevice(session.baseUrl, token, session.deviceId, deviceName())
             val problem = push(session, userId)
             pull(session, userId)
-            problem
+            return problem
         } catch (e: ApiException) {
             if (e.code == 401) {
+                ReminderScheduler(app).cancelAll(userId)
                 sessionStore.clearAuth()
                 throw AuthExpired()
             }
-            e.message ?: "同步失败。"
+            return e.message ?: "同步失败。"
         } catch (_: IOException) {
-            "没有连上服务器，内容已留在这台手机。"
+            return "没有连上服务器，内容已留在这台手机。"
+        } finally {
+            val current = sessionStore.read()
+            if (current.userId == userId && !current.token.isNullOrBlank()) {
+                ReminderScheduler(app).reschedule(userId)
+            }
         }
     }
 
@@ -324,7 +366,12 @@ class Repository(context: Context) {
         if (!incoming.deleted && localTodo != null && localTodo.dirty && isAfter(localTodo.updatedAt, incoming.updatedAt)) {
             return
         }
-        local.upsertTodo(userId, incoming.copy(dirty = false, remote = true))
+        val notified = if (localTodo != null && sameInstant(localTodo.notifiedRemindAt, incoming.remindAt)) {
+            incoming.remindAt
+        } else {
+            null
+        }
+        local.upsertTodo(userId, incoming.copy(dirty = false, remote = true, notifiedRemindAt = notified))
     }
 
     private fun applyMoment(userId: String, incoming: Moment) {

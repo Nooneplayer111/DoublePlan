@@ -24,6 +24,11 @@ class LocalStore(context: Context) {
         arrayOf(id),
     ).firstOrNull()
 
+    fun allTodos(userId: String): List<Todo> = queryTodos(
+        "$TODO_COLUMNS FROM todos WHERE user_id = ?",
+        arrayOf(userId),
+    )
+
     fun upsertTodo(userId: String, todo: Todo) {
         val values = ContentValues().apply {
             put("id", todo.id)
@@ -37,8 +42,16 @@ class LocalStore(context: Context) {
             put("deleted", if (todo.deleted) 1 else 0)
             put("dirty", if (todo.dirty) 1 else 0)
             put("remote", if (todo.remote) 1 else 0)
+            put("notified_remind_at", todo.notifiedRemindAt)
         }
         db.insertWithOnConflict("todos", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun markNotified(id: String, remindAt: String) {
+        val values = ContentValues().apply {
+            put("notified_remind_at", remindAt)
+        }
+        db.update("todos", values, "id = ?", arrayOf(id))
     }
 
     fun markTodo(id: String, dirty: Boolean, remote: Boolean) {
@@ -142,6 +155,7 @@ class LocalStore(context: Context) {
                         deleted = cursor.getInt(7) != 0,
                         dirty = cursor.getInt(8) != 0,
                         remote = cursor.getInt(9) != 0,
+                        notifiedRemindAt = cursor.stringOrNull(10),
                     ),
                 )
             }
@@ -173,7 +187,7 @@ class LocalStore(context: Context) {
 
     private fun Cursor.stringOrNull(index: Int): String? = if (isNull(index)) null else getString(index)
 
-    private class Helper(context: Context) : SQLiteOpenHelper(context, "doublepan.db", null, 1) {
+    private class Helper(context: Context) : SQLiteOpenHelper(context, "doublepan.db", null, 2) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL(
                 """
@@ -188,7 +202,8 @@ class LocalStore(context: Context) {
                     updated_at TEXT NOT NULL,
                     deleted INTEGER NOT NULL,
                     dirty INTEGER NOT NULL,
-                    remote INTEGER NOT NULL
+                    remote INTEGER NOT NULL,
+                    notified_remind_at TEXT
                 )
                 """.trimIndent(),
             )
@@ -221,12 +236,16 @@ class LocalStore(context: Context) {
             )
         }
 
-        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+            if (oldVersion < 2) {
+                db.execSQL("ALTER TABLE todos ADD COLUMN notified_remind_at TEXT")
+            }
+        }
     }
 
     companion object {
         private const val TODO_COLUMNS =
-            "SELECT id, title, note, due_at, remind_at, completed_at, updated_at, deleted, dirty, remote"
+            "SELECT id, title, note, due_at, remind_at, completed_at, updated_at, deleted, dirty, remote, notified_remind_at"
         private const val MOMENT_COLUMNS =
             "SELECT id, device_id, body, taken_at, updated_at, deleted, dirty, remote"
     }

@@ -143,11 +143,15 @@ class ApiClient {
         if (partial) {
             json.put("note", todo.note ?: JSONObject.NULL)
             json.put("completedAt", todo.completedAt ?: JSONObject.NULL)
+            json.put("remindAt", todo.remindAt ?: JSONObject.NULL)
         } else if (todo.note != null) {
             json.put("note", todo.note)
         }
         if (!partial && todo.completedAt != null) {
             json.put("completedAt", todo.completedAt)
+        }
+        if (!partial && todo.remindAt != null) {
+            json.put("remindAt", todo.remindAt)
         }
         json.put("updatedAt", todo.updatedAt)
         return json
