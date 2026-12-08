@@ -41,3 +41,6 @@ secrets.properties
 Thumbs.db
 *.log
 *.hprof
+
+# Photos a local server streams to disk (DOUBLEPAN_FILES_DIR default)
+data/files/

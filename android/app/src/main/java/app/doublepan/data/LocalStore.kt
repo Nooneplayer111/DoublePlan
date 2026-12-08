@@ -101,6 +101,7 @@ class LocalStore(context: Context) {
                     put("mime", asset.mime)
                     put("byte_size", asset.byteSize)
                     put("local_uri", asset.localUri)
+                    put("transfer_id", asset.transferId)
                 }
                 db.insertWithOnConflict("assets", null, assetValues, SQLiteDatabase.CONFLICT_REPLACE)
             }
@@ -118,9 +119,58 @@ class LocalStore(context: Context) {
         db.update("moments", values, "id = ?", arrayOf(id))
     }
 
+    fun visibleTransfers(userId: String): List<Transfer> = queryTransfers(
+        "$TRANSFER_COLUMNS FROM transfers WHERE user_id = ? ORDER BY created_at DESC",
+        arrayOf(userId),
+    )
+
+    fun findTransfer(userId: String, id: String): Transfer? = queryTransfers(
+        "$TRANSFER_COLUMNS FROM transfers WHERE user_id = ? AND id = ?",
+        arrayOf(userId, id),
+    ).firstOrNull()
+
+    fun upsertTransfer(userId: String, transfer: Transfer) {
+        db.insertWithOnConflict("transfers", null, transferValues(userId, transfer), SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun replaceTransfers(userId: String, rows: List<Transfer>) {
+        db.beginTransaction()
+        try {
+            db.delete("transfers", "user_id = ?", arrayOf(userId))
+            for (row in rows) {
+                db.insertWithOnConflict(
+                    "transfers",
+                    null,
+                    transferValues(userId, row),
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun deleteTransfer(userId: String, id: String) {
+        db.delete("transfers", "user_id = ? AND id = ?", arrayOf(userId, id))
+    }
+
+    private fun transferValues(userId: String, transfer: Transfer): ContentValues {
+        return ContentValues().apply {
+            put("id", transfer.id)
+            put("user_id", userId)
+            put("sender_device_id", transfer.senderDeviceId)
+            put("original_name", transfer.originalName)
+            put("mime", transfer.mime)
+            put("byte_size", transfer.byteSize)
+            put("created_at", transfer.createdAt)
+            put("local_path", transfer.localPath)
+        }
+    }
+
     private fun assetsOf(momentId: String): List<Asset> {
         db.rawQuery(
-            "SELECT id, client_asset_id, mime, byte_size, local_uri FROM assets WHERE moment_id = ? ORDER BY rowid",
+            "SELECT id, client_asset_id, mime, byte_size, local_uri, transfer_id FROM assets WHERE moment_id = ? ORDER BY rowid",
             arrayOf(momentId),
         ).use { cursor ->
             val rows = ArrayList<Asset>(cursor.count)
@@ -132,6 +182,27 @@ class LocalStore(context: Context) {
                         mime = cursor.getString(2),
                         byteSize = cursor.getLong(3),
                         localUri = cursor.stringOrNull(4),
+                        transferId = cursor.stringOrNull(5),
+                    ),
+                )
+            }
+            return rows
+        }
+    }
+
+    private fun queryTransfers(sql: String, args: Array<String>): List<Transfer> {
+        db.rawQuery(sql, args).use { cursor ->
+            val rows = ArrayList<Transfer>(cursor.count)
+            while (cursor.moveToNext()) {
+                rows.add(
+                    Transfer(
+                        id = cursor.getString(0),
+                        senderDeviceId = cursor.getString(1),
+                        originalName = cursor.getString(2),
+                        mime = cursor.getString(3),
+                        byteSize = cursor.getLong(4),
+                        createdAt = cursor.getString(5),
+                        localPath = cursor.stringOrNull(6),
                     ),
                 )
             }
@@ -187,7 +258,7 @@ class LocalStore(context: Context) {
 
     private fun Cursor.stringOrNull(index: Int): String? = if (isNull(index)) null else getString(index)
 
-    private class Helper(context: Context) : SQLiteOpenHelper(context, "doublepan.db", null, 2) {
+    private class Helper(context: Context) : SQLiteOpenHelper(context, "doublepan.db", null, 3) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL(
                 """
@@ -230,7 +301,23 @@ class LocalStore(context: Context) {
                     client_asset_id TEXT NOT NULL,
                     mime TEXT NOT NULL,
                     byte_size INTEGER NOT NULL,
-                    local_uri TEXT
+                    local_uri TEXT,
+                    transfer_id TEXT
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                """
+                CREATE TABLE transfers (
+                    id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    sender_device_id TEXT NOT NULL,
+                    original_name TEXT NOT NULL,
+                    mime TEXT NOT NULL,
+                    byte_size INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    local_path TEXT,
+                    PRIMARY KEY (user_id, id)
                 )
                 """.trimIndent(),
             )
@@ -240,6 +327,24 @@ class LocalStore(context: Context) {
             if (oldVersion < 2) {
                 db.execSQL("ALTER TABLE todos ADD COLUMN notified_remind_at TEXT")
             }
+            if (oldVersion < 3) {
+                db.execSQL("ALTER TABLE assets ADD COLUMN transfer_id TEXT")
+                db.execSQL(
+                    """
+                    CREATE TABLE transfers (
+                        id TEXT NOT NULL,
+                        user_id TEXT NOT NULL,
+                        sender_device_id TEXT NOT NULL,
+                        original_name TEXT NOT NULL,
+                        mime TEXT NOT NULL,
+                        byte_size INTEGER NOT NULL,
+                        created_at TEXT NOT NULL,
+                        local_path TEXT,
+                        PRIMARY KEY (user_id, id)
+                    )
+                    """.trimIndent(),
+                )
+            }
         }
     }
 
@@ -248,5 +353,7 @@ class LocalStore(context: Context) {
             "SELECT id, title, note, due_at, remind_at, completed_at, updated_at, deleted, dirty, remote, notified_remind_at"
         private const val MOMENT_COLUMNS =
             "SELECT id, device_id, body, taken_at, updated_at, deleted, dirty, remote"
+        private const val TRANSFER_COLUMNS =
+            "SELECT id, sender_device_id, original_name, mime, byte_size, created_at, local_path"
     }
 }

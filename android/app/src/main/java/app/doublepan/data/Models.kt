@@ -22,6 +22,17 @@ data class Asset(
     val mime: String,
     val byteSize: Long,
     val localUri: String?,
+    val transferId: String? = null,
+)
+
+data class Transfer(
+    val id: String,
+    val senderDeviceId: String,
+    val originalName: String,
+    val mime: String,
+    val byteSize: Long,
+    val createdAt: String,
+    val localPath: String? = null,
 )
 
 data class Moment(

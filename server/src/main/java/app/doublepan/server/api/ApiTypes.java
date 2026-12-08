@@ -1,5 +1,6 @@
 package app.doublepan.server.api;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
@@ -22,7 +23,12 @@ public final class ApiTypes {
             Instant updatedAt,
             Instant deletedAt) {}
 
-    public record AssetResponse(UUID id, UUID deviceId, String clientAssetId, String mime, long byteSize) {}
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record AssetResponse(
+            UUID id, UUID deviceId, String clientAssetId, String mime, long byteSize, UUID transferId) {}
+
+    public record TransferResponse(
+            UUID id, UUID senderDeviceId, String originalName, String mime, long byteSize, Instant createdAt) {}
 
     public record MomentResponse(
             UUID id,

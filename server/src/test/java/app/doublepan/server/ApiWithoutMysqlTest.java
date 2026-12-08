@@ -63,4 +63,19 @@ class ApiWithoutMysqlTest {
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNSUPPORTED_MEDIA_TYPE);
         assertThat(response.getBody()).contains("unsupported_media_type");
     }
+
+    @Test
+    void photoUploadWithoutMysqlStillBoots() {
+        ResponseEntity<String> health = rest.getForEntity("/health", String.class);
+        assertThat(health.getStatusCode()).isEqualTo(HttpStatus.OK);
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.parseMediaType("multipart/form-data; boundary=bound"));
+        ResponseEntity<String> upload = rest.exchange(
+                "/api/transfers",
+                HttpMethod.POST,
+                new HttpEntity<>("--bound--\r\n", headers),
+                String.class);
+        assertThat(upload.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        assertThat(upload.getBody()).contains("database_unavailable");
+    }
 }

@@ -1,19 +1,26 @@
 package app.doublepan.data
 
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 
 /**
- * Talks to the phase-1 API. Request bodies and bearer tokens are not logged.
- * Asset payloads are metadata only: id, clientAssetId, mime, byteSize.
+ * Talks to the API. Request bodies and bearer tokens are not logged.
+ * Photo bytes are copied in 8KB chunks. They are not collected into a byte array.
  */
 class ApiClient {
     private val client = OkHttpClient.Builder()
@@ -76,6 +83,128 @@ class ApiClient {
         return SyncPage(parseTodos(body.optJSONArray("todos")), parseMoments(body.optJSONArray("moments")))
     }
 
+    fun upload(
+        baseUrl: String,
+        token: String,
+        deviceId: String,
+        filename: String,
+        mime: String,
+        byteSize: Long,
+        open: () -> InputStream,
+        copyTo: File,
+    ): Transfer {
+        val fileBody = object : RequestBody() {
+            override fun contentType() = mime.toMediaTypeOrJson()
+
+            override fun contentLength(): Long = if (byteSize > 0) byteSize else -1
+
+            override fun writeTo(sink: BufferedSink) {
+                copyTo.parentFile?.mkdirs()
+                var sent = 0L
+                open().use { input ->
+                    FileOutputStream(copyTo).use { copy ->
+                        val buffer = ByteArray(BUFFER_BYTES)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) {
+                                break
+                            }
+                            sent += read.toLong()
+                            if (sent > MAX_PHOTO_BYTES) {
+                                throw IOException("照片超过 16MB，没有上传。")
+                            }
+                            sink.write(buffer, 0, read)
+                            copy.write(buffer, 0, read)
+                        }
+                    }
+                }
+            }
+        }
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("deviceId", deviceId)
+            .addFormDataPart("file", filename, fileBody)
+            .build()
+        val request = Request.Builder()
+            .url("$baseUrl/api/transfers")
+            .header("Authorization", "Bearer $token")
+            .post(body)
+            .build()
+        val json = call(request) ?: throw ApiException(500, "没有收到上传结果。")
+        return parseTransfer(json)
+    }
+
+    fun listTransfers(baseUrl: String, token: String): List<Transfer> {
+        val request = Request.Builder()
+            .url("$baseUrl/api/transfers")
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        val text = try {
+            read(request).orEmpty()
+        } catch (_: JSONException) {
+            throw ApiException(500, "服务器返回了无法识别的内容。")
+        }
+        if (text.isBlank()) {
+            return emptyList()
+        }
+        val array = try {
+            JSONArray(text)
+        } catch (_: JSONException) {
+            throw ApiException(500, "服务器返回了无法识别的内容。")
+        }
+        val rows = ArrayList<Transfer>(array.length())
+        for (index in 0 until array.length()) {
+            rows.add(parseTransfer(array.getJSONObject(index)))
+        }
+        return rows
+    }
+
+    fun download(baseUrl: String, token: String, id: String, output: OutputStream) {
+        val request = Request.Builder()
+            .url("$baseUrl/api/transfers/$id/content")
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        try {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    val text = response.body?.string().orEmpty()
+                    throw ApiException(response.code, errorMessage(response.code, text))
+                }
+                val source = response.body?.byteStream() ?: throw IOException("没有下载到照片。")
+                source.use { input ->
+                    val buffer = ByteArray(BUFFER_BYTES)
+                    var sent = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) {
+                            break
+                        }
+                        sent += read.toLong()
+                        if (sent > MAX_PHOTO_BYTES) {
+                            throw ApiException(413, "照片超过 16MB，没有下载。")
+                        }
+                        output.write(buffer, 0, read)
+                    }
+                }
+            }
+        } catch (e: ApiException) {
+            throw e
+        } catch (e: IOException) {
+            throw IOException("没有连上服务器。", e)
+        }
+    }
+
+    fun deleteTransfer(baseUrl: String, token: String, id: String) {
+        val request = Request.Builder()
+            .url("$baseUrl/api/transfers/$id")
+            .header("Authorization", "Bearer $token")
+            .delete()
+            .build()
+        call(request)
+    }
+
     private fun auth(url: String, username: String, password: String): Auth {
         val json = JSONObject()
         json.put("username", username)
@@ -103,6 +232,18 @@ class ApiClient {
 
     private fun call(request: Request): JSONObject? {
         try {
+            val text = read(request) ?: return null
+            if (text.isBlank()) {
+                return JSONObject()
+            }
+            return JSONObject(text)
+        } catch (_: JSONException) {
+            throw ApiException(500, "服务器返回了无法识别的内容。")
+        }
+    }
+
+    private fun read(request: Request): String? {
+        try {
             client.newCall(request).execute().use { response ->
                 val text = response.body?.string().orEmpty()
                 if (response.code == 204) {
@@ -111,20 +252,31 @@ class ApiClient {
                 if (!response.isSuccessful) {
                     throw ApiException(response.code, errorMessage(response.code, text))
                 }
-                if (text.isBlank()) {
-                    return JSONObject()
-                }
-                return JSONObject(text)
+                return text
             }
         } catch (e: ApiException) {
             throw e
-        } catch (_: JSONException) {
-            throw ApiException(500, "服务器返回了无法识别的内容。")
         } catch (e: IllegalArgumentException) {
             throw IllegalArgumentException("服务器地址无法使用。", e)
         } catch (e: IOException) {
+            val message = photoMessage(e)
+            if (message != null) {
+                throw IOException(message, e)
+            }
             throw IOException("没有连上服务器。", e)
         }
+    }
+
+    private fun photoMessage(error: Throwable): String? {
+        var current: Throwable? = error
+        while (current != null) {
+            val message = current.message
+            if (message == "照片读不出来。" || message == "照片超过 16MB，没有上传。") {
+                return message
+            }
+            current = current.cause
+        }
+        return null
     }
 
     private fun errorMessage(code: Int, text: String): String {
@@ -173,6 +325,9 @@ class ApiClient {
             item.put("clientAssetId", asset.clientAssetId)
             item.put("mime", asset.mime)
             item.put("byteSize", asset.byteSize)
+            if (!asset.transferId.isNullOrBlank()) {
+                item.put("transferId", asset.transferId)
+            }
             assets.put(item)
         }
         json.put("assets", assets)
@@ -242,10 +397,26 @@ class ApiClient {
                     mime = obj.getString("mime"),
                     byteSize = obj.getLong("byteSize"),
                     localUri = null,
+                    transferId = obj.textOrNull("transferId"),
                 ),
             )
         }
         return rows
+    }
+
+    private fun parseTransfer(obj: JSONObject): Transfer {
+        return Transfer(
+            id = obj.getString("id"),
+            senderDeviceId = obj.getString("senderDeviceId"),
+            originalName = obj.getString("originalName"),
+            mime = obj.getString("mime"),
+            byteSize = obj.getLong("byteSize"),
+            createdAt = obj.getString("createdAt"),
+        )
+    }
+
+    private fun String.toMediaTypeOrJson() = runCatching { toMediaType() }.getOrElse {
+        "application/octet-stream".toMediaType()
     }
 
     private fun JSONObject.textOrNull(key: String): String? {
@@ -261,5 +432,7 @@ class ApiClient {
 
     companion object {
         private val JSON = "application/json; charset=utf-8".toMediaType()
+        private const val BUFFER_BYTES = 8 * 1024
+        private const val MAX_PHOTO_BYTES = 16L * 1024 * 1024
     }
 }
