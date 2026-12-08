@@ -2,10 +2,10 @@
 
 手机应用。同一个仓库里有两个模块：
 
-- `android`：Kotlin + Jetpack Compose 客户端。用 Android Studio 打开 `android` 目录。目前是可侧载的骨架，还没有登录和业务界面。
+- `android`：Kotlin + Jetpack Compose 客户端。登录、待办和片刻。照片留在手机上，同步的是文字和照片元数据。
 - `server`：Spring Boot 3。`GET /health` 不访问数据库。设置 MySQL 环境变量后，提供账号、设备、待办和片刻文字接口。
 
-没有状态栏通知，也没有传照片。数据库里不存照片字节。
+没有状态栏通知，也没有传照片文件。数据库里不存照片字节。
 
 ## 打开 Android 模块
 
@@ -17,7 +17,11 @@
 ./gradlew assembleDebug
 ```
 
-APK 在 `android/app/build/outputs/apk/debug/`。手机允许「安装未知应用」后即可安装。不需要服务器 IP，也不需要 root 密码。
+APK 在 `android/app/build/outputs/apk/debug/`。手机允许「安装未知应用」后即可安装。不需要 root 密码。
+
+模拟器里默认连 `http://10.0.2.2:8080`，也就是电脑上的服务。登录页可以改这个地址。登录后的令牌保存在手机里。待办和片刻先写在手机上，再同步到服务。照片从相册选取，只留在这台手机上，不会上传文件。
+
+真机调试时，把登录页的地址改成电脑的局域网地址，例如 `http://192.168.1.10:8080`。不要把真实地址写进仓库。
 
 ## 本机用 JDK 运行服务端
 
