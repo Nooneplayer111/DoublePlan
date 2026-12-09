@@ -18,6 +18,7 @@ import java.util.UUID;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
@@ -32,14 +33,18 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@ExtendWith(RequiresMysqlCondition.class)
 class PhoneApiTest {
 
-    private static final MysqlTestServer MYSQL = MysqlTestServer.start();
+    private static final MysqlTestServer MYSQL = MysqlTestServer.isAvailable() ? MysqlTestServer.start() : null;
     private static final Path FILES =
             Path.of(System.getProperty("java.io.tmpdir"), "doublepan-files-" + UUID.randomUUID());
 
     @DynamicPropertySource
     static void mysqlProperties(DynamicPropertyRegistry registry) {
+        if (MYSQL == null) {
+            throw new IllegalStateException(MysqlTestServer.SKIP_MESSAGE);
+        }
         registry.add("doublepan.mysql.url", MYSQL::jdbcUrl);
         registry.add("doublepan.mysql.username", MYSQL::username);
         registry.add("doublepan.mysql.password", MYSQL::password);
@@ -49,7 +54,9 @@ class PhoneApiTest {
 
     @AfterAll
     static void stopMysql() throws Exception {
-        MYSQL.close();
+        if (MYSQL != null) {
+            MYSQL.close();
+        }
         if (Files.exists(FILES)) {
             try (var walk = Files.walk(FILES)) {
                 walk.sorted(Comparator.reverseOrder()).forEach(path -> {

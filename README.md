@@ -7,9 +7,25 @@
 
 待办可以设一个提醒时间。到点时在状态栏出现一条普通通知，不申请精确闹钟权限，系统省电可能会让它稍晚出现。上传的照片单张不超过 16MB，目录一共不超过 1GB，不会自动删除。
 
+这个仓库只用 **JDK 17**。Java 25 配不上 Gradle 8.13，会在下载完 Gradle 后只报一个 `25`。把 `JAVA_HOME` 指到 JDK 17。
+
+## 在 Windows 上编译
+
+1. 安装 JDK 17，并把 `JAVA_HOME` 设成它的目录，例如 `C:\Program Files\Java\jdk-17`。不要用 Java 25。
+2. 服务端在 `server` 目录打包。没有安装 `mysqld` 时不要跑完整测试，直接：
+
+```bat
+mvn -DskipTests package
+java -Xms64m -Xmx192m -XX:MaxMetaspaceSize=96m -XX:MaxDirectMemorySize=32m -jar target\doublepan-server-0.0.1-SNAPSHOT.jar
+```
+
+打开 <http://127.0.0.1:8080/health>，看到 `{"status":"UP"}` 即表示进程已启动。健康检查不访问 MySQL。没装 Maven 时，把上面的 `mvn` 换成 `mvnw.cmd`。
+
+3. Android Studio 选择 **Open**，打开本仓库里的 `android` 目录，不要打开仓库根目录。**Settings → Build, Execution, Deployment → Build Tools → Gradle → Gradle JDK** 选 JDK 17。命令行在 `android` 目录执行 `gradlew.bat assembleDebug`。
+
 ## 打开 Android 模块
 
-安装 Android Studio 后，选择 **Open**，打开本仓库里的 `android` 目录，不要打开仓库根目录。等 Gradle 同步完成。
+安装 Android Studio 后，选择 **Open**，打开本仓库里的 `android` 目录，不要打开仓库根目录。Gradle JDK 选 JDK 17，再等同步完成。
 
 打 debug APK：菜单 **Build → Build Bundle(s) / APK(s) → Build APK(s)**，或在 `android` 目录执行：
 
@@ -25,7 +41,7 @@ APK 在 `android/app/build/outputs/apk/debug/`。手机允许「安装未知应�
 
 ## 本机用 JDK 运行服务端
 
-需要 JDK 17 或更高版本。在 `server` 目录：
+只用 JDK 17。在 `server` 目录：
 
 ```bash
 ./mvnw package
@@ -44,7 +60,7 @@ java -Xms64m -Xmx192m -XX:MaxMetaspaceSize=96m -XX:MaxDirectMemorySize=32m -jar 
 
 连接池最多 5 个连接。服务启动后会在这个 schema 里建表。文字请求体超过 256KB 会拒绝。登录令牌只以哈希存在库里。
 
-`./mvnw test` 会自己在本机拉起 MySQL。本机有 Docker 时用 Testcontainers，否则启动本机的 `mysqld`。测试不连接远程数据库。
+`./mvnw test` 会自己在本机拉起 MySQL。本机有 Docker 时用 Testcontainers，否则启动本机的 `mysqld`。测试不连接远程数据库。没有 `mysqld` 也没有 Docker 时，需要数据库的集成测试会跳过并打印说明，`mvn test` 和 `mvn package` 仍然成功。Windows 上如果没装 MySQL，用上一节的 `mvn -DskipTests package` 打包。装有 `mysqld` 的 Linux 或 CI 会照常跑这些测试。
 
 第一阶段接口，除注册和登录外都要带 `Authorization: Bearer`：
 
