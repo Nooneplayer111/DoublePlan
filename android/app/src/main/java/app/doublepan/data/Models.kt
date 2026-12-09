@@ -13,6 +13,7 @@ data class Todo(
     val deleted: Boolean,
     val dirty: Boolean,
     val remote: Boolean,
+    val notifiedRemindAt: String? = null,
 )
 
 data class Asset(

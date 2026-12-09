@@ -1,12 +1,19 @@
 package app.doublepan.ui
 
+import android.Manifest
+import android.app.DatePickerDialog
+import android.app.TimePickerDialog
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia
 import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
+import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -42,6 +49,7 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -64,10 +72,12 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import app.doublepan.AppViewModel
 import app.doublepan.DoublePanTheme
+import app.doublepan.R
 import app.doublepan.data.Asset
 import app.doublepan.data.Moment
 import app.doublepan.data.Todo
 import java.time.Instant
+import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlin.math.max
@@ -94,6 +104,7 @@ fun DoublePanApp(viewModel: AppViewModel) {
                     onLogout = viewModel::logout,
                     onAddTodo = viewModel::addTodo,
                     onToggleTodo = viewModel::toggleTodo,
+                    onSetReminder = viewModel::setReminder,
                     onAddMoment = viewModel::addMoment,
                 )
             } else {
@@ -192,6 +203,7 @@ private fun HomeScreen(
     onLogout: () -> Unit,
     onAddTodo: (String) -> Unit,
     onToggleTodo: (String) -> Unit,
+    onSetReminder: (String, String?) -> Unit,
     onAddMoment: (String, List<Uri>) -> Unit,
 ) {
     var tab by remember { mutableIntStateOf(0) }
@@ -225,7 +237,13 @@ private fun HomeScreen(
             Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("片刻") })
         }
         if (tab == 0) {
-            TodoPane(todos = todos, busy = busy, onAdd = onAddTodo, onToggle = onToggleTodo)
+            TodoPane(
+                todos = todos,
+                busy = busy,
+                onAdd = onAddTodo,
+                onToggle = onToggleTodo,
+                onSetReminder = onSetReminder,
+            )
         } else {
             MomentPane(moments = moments, busy = busy, onSave = onAddMoment)
         }
@@ -238,7 +256,28 @@ private fun TodoPane(
     busy: Boolean,
     onAdd: (String) -> Unit,
     onToggle: (String) -> Unit,
+    onSetReminder: (String, String?) -> Unit,
 ) {
+    val context = LocalContext.current
+    var askedNotification by remember { mutableStateOf(false) }
+    val permissionLauncher = rememberLauncherForActivityResult(RequestPermission()) { }
+    fun ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33 || askedNotification) {
+            return
+        }
+        val granted = context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            askedNotification = true
+            permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+    LaunchedEffect(todos) {
+        val waiting = todos.any { it.completedAt == null && it.remindAt != null }
+        if (waiting) {
+            ensureNotificationPermission()
+        }
+    }
     var title by remember { mutableStateOf("") }
     Column(modifier = Modifier.fillMaxSize()) {
         LazyColumn(modifier = Modifier.weight(1f)) {
@@ -262,11 +301,24 @@ private fun TodoPane(
                         checked = todo.completedAt != null,
                         onCheckedChange = { onToggle(todo.id) },
                     )
-                    Text(
-                        text = todo.title,
-                        modifier = Modifier.weight(1f),
-                        textDecoration = if (todo.completedAt != null) TextDecoration.LineThrough else null,
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = todo.title,
+                            textDecoration = if (todo.completedAt != null) TextDecoration.LineThrough else null,
+                        )
+                        if (todo.completedAt == null) {
+                            ReminderLine(
+                                remindAt = todo.remindAt,
+                                onPick = {
+                                    pickReminder(context) { instant ->
+                                        onSetReminder(todo.id, instant)
+                                        ensureNotificationPermission()
+                                    }
+                                },
+                                onClear = { onSetReminder(todo.id, null) },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -304,6 +356,57 @@ private fun TodoPane(
             }
         }
     }
+}
+
+@Composable
+private fun ReminderLine(
+    remindAt: String?,
+    onPick: () -> Unit,
+    onClear: () -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text = if (remindAt == null) "设置提醒" else "提醒 ${formatWhen(remindAt)}",
+            modifier = Modifier.clickable(onClick = onPick),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        if (remindAt != null) {
+            Text(
+                text = "取消",
+                modifier = Modifier
+                    .padding(start = 12.dp)
+                    .clickable(onClick = onClear),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+private fun pickReminder(context: android.content.Context, onPicked: (String) -> Unit) {
+    val now = LocalDateTime.now()
+    DatePickerDialog(
+        context,
+        { _, year, month, day ->
+            TimePickerDialog(
+                context,
+                R.style.Theme_DoublePan_TimePicker,
+                { _, hour, minute ->
+                    val instant = LocalDateTime.of(year, month + 1, day, hour, minute)
+                        .atZone(ZoneId.systemDefault())
+                        .toInstant()
+                    onPicked(instant.toString())
+                },
+                now.hour,
+                now.minute,
+                true,
+            ).show()
+        },
+        now.year,
+        now.monthValue - 1,
+        now.dayOfMonth,
+    ).show()
 }
 
 @Composable

@@ -73,6 +73,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun setReminder(id: String, remindAt: String?) {
+        viewModelScope.launch {
+            try {
+                reload(repo.setReminder(id, remindAt))
+            } catch (_: AuthExpired) {
+                reload("登录已失效，请重新登录。")
+            } catch (error: Exception) {
+                _state.update { it.copy(message = error.message ?: "没有设上提醒") }
+            }
+        }
+    }
+
     fun toggleTodo(id: String) {
         viewModelScope.launch {
             try {
