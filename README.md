@@ -1,11 +1,11 @@
 # DoublePan
 
-手机应用的工程骨架。同一个仓库里有两个模块：
+手机应用。同一个仓库里有两个模块：
 
-- `android`：Kotlin + Jetpack Compose 客户端，用来打可侧载的 APK
-- `server`：Spring Boot 3 服务，目前只提供健康检查
+- `android`：Kotlin + Jetpack Compose 客户端。用 Android Studio 打开 `android` 目录。目前是可侧载的骨架，还没有登录和业务界面。
+- `server`：Spring Boot 3。`GET /health` 不访问数据库。设置 MySQL 环境变量后，提供账号、设备、待办和片刻文字接口。
 
-这一步没有账号、待办、美好时刻、通知或传照片，也不连接 MySQL，不保存照片。
+没有状态栏通知，也没有传照片。数据库里不存照片字节。
 
 ## 打开 Android 模块
 
@@ -17,7 +17,7 @@
 ./gradlew assembleDebug
 ```
 
-APK 在 `android/app/build/outputs/apk/debug/`。手机允许「安装未知应用」后即可安装。这一步不需要服务器 IP，也不需要 root 密码。
+APK 在 `android/app/build/outputs/apk/debug/`。手机允许「安装未知应用」后即可安装。不需要服务器 IP，也不需要 root 密码。
 
 ## 本机用 JDK 运行服务端
 
@@ -25,12 +25,32 @@ APK 在 `android/app/build/outputs/apk/debug/`。手机允许「安装未知应�
 
 ```bash
 ./mvnw package
-java -jar target/doublepan-server-0.0.1-SNAPSHOT.jar
+java -Xms64m -Xmx192m -XX:MaxMetaspaceSize=96m -XX:MaxDirectMemorySize=32m -jar target/doublepan-server-0.0.1-SNAPSHOT.jar
 ```
 
-浏览器打开 <http://127.0.0.1:8080/health>，看到 `{"status":"UP"}` 即表示已经启动。
+打开 <http://127.0.0.1:8080/health>，看到 `{"status":"UP"}` 即表示进程已启动。健康检查不访问 MySQL。
 
-这一步不需要服务器 IP，也不需要 root 密码。不要把数据库密码或其他密钥放进仓库。
+未设置数据库环境变量时，`/api/**` 返回 503。不需要服务器 IP，也不需要 root 密码。不要把数据库密码写进仓库。
+
+接口要连数据库时，使用只属于本应用的 schema 和账号（不要用 root），并设置：
+
+- `DOUBLEPAN_MYSQL_URL`：JDBC 地址，库名写在 URL 里
+- `DOUBLEPAN_MYSQL_USERNAME`
+- `DOUBLEPAN_MYSQL_PASSWORD`
+
+连接池最多 5 个连接。服务启动后会在这个 schema 里建表。文字请求体超过 256KB 会拒绝。登录令牌只以哈希存在库里。
+
+`./mvnw test` 会自己在本机拉起 MySQL。本机有 Docker 时用 Testcontainers，否则启动本机的 `mysqld`。测试不连接远程数据库。
+
+第一阶段接口，除注册和登录外都要带 `Authorization: Bearer`：
+
+- `POST /api/auth/register`，`POST /api/auth/login`，`POST /api/auth/logout`
+- `POST /api/devices`
+- `POST /api/todos`，`PATCH /api/todos/{id}`，`DELETE /api/todos/{id}`
+- `POST /api/moments`，`PATCH /api/moments/{id}`，`DELETE /api/moments/{id}`（只有文字和照片元数据）
+- `GET /api/sync?since=`
+
+删除待办或片刻会留下删除时间，之后的增量同步能把删除带到另一台手机。
 
 ## 以后部署时的 JVM 参数
 
