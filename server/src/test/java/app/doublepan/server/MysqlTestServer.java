@@ -1,5 +1,6 @@
 package app.doublepan.server;
 
+import java.io.File;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.nio.file.Files;
@@ -32,7 +33,17 @@ final class MysqlTestServer implements AutoCloseable {
         this.shutdown = shutdown;
     }
 
+    static boolean isAvailable() {
+        return dockerWorks() || locateMysqld() != null;
+    }
+
+    static final String SKIP_MESSAGE =
+            "跳过需要本机 MySQL 的集成测试：没有找到 mysqld，也没有 Docker。装有 mysqld 的 Linux 或 CI 会运行这些测试。只打包请用 mvn -DskipTests package。";
+
     static MysqlTestServer start() {
+        if (!isAvailable()) {
+            throw new IllegalStateException(SKIP_MESSAGE);
+        }
         MysqlTestServer server = dockerWorks() ? startContainer() : startProcess();
         Runtime.getRuntime().addShutdownHook(new Thread(server::close, "doublepan-mysql-stop"));
         return server;
@@ -156,6 +167,14 @@ final class MysqlTestServer implements AutoCloseable {
     }
 
     private static Path findMysqld() {
+        Path found = locateMysqld();
+        if (found == null) {
+            throw new IllegalStateException(SKIP_MESSAGE);
+        }
+        return found;
+    }
+
+    private static Path locateMysqld() {
         String override = System.getenv("DOUBLEPAN_TEST_MYSQLD");
         if (override != null && !override.isBlank() && Files.isExecutable(Path.of(override))) {
             return Path.of(override);
@@ -165,16 +184,21 @@ final class MysqlTestServer implements AutoCloseable {
             return packaged;
         }
         String path = System.getenv("PATH");
-        if (path != null) {
-            for (String directory : path.split(":")) {
-                Path candidate = Path.of(directory).resolve("mysqld");
+        if (path == null) {
+            return null;
+        }
+        for (String directory : path.split(File.pathSeparator)) {
+            if (directory.isBlank()) {
+                continue;
+            }
+            for (String name : new String[] {"mysqld", "mysqld.exe"}) {
+                Path candidate = Path.of(directory).resolve(name);
                 if (Files.isExecutable(candidate)) {
                     return candidate;
                 }
             }
         }
-        throw new IllegalStateException(
-                "mysqld is not installed and Docker is not available. Tests start MySQL locally and do not use a remote host.");
+        return null;
     }
 
     private static int freePort() {

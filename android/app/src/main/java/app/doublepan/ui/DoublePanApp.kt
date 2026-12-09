@@ -76,6 +76,7 @@ import app.doublepan.R
 import app.doublepan.data.Asset
 import app.doublepan.data.Moment
 import app.doublepan.data.Todo
+import app.doublepan.data.Transfer
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -100,12 +101,16 @@ fun DoublePanApp(viewModel: AppViewModel) {
                     message = state.message,
                     todos = state.todos,
                     moments = state.moments,
+                    transfers = state.transfers,
                     onSync = viewModel::sync,
                     onLogout = viewModel::logout,
                     onAddTodo = viewModel::addTodo,
                     onToggleTodo = viewModel::toggleTodo,
                     onSetReminder = viewModel::setReminder,
                     onAddMoment = viewModel::addMoment,
+                    onUpload = viewModel::upload,
+                    onDownload = viewModel::download,
+                    onDeleteTransfer = viewModel::deleteTransfer,
                 )
             } else {
                 LoginScreen(
@@ -138,7 +143,7 @@ private fun LoginScreen(
     ) {
         Text(text = "DoublePan", style = MaterialTheme.typography.headlineMedium)
         Text(
-            text = "待办和片刻",
+            text = "待办、片刻和照片",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -199,12 +204,16 @@ private fun HomeScreen(
     message: String?,
     todos: List<Todo>,
     moments: List<Moment>,
+    transfers: List<Transfer>,
     onSync: () -> Unit,
     onLogout: () -> Unit,
     onAddTodo: (String) -> Unit,
     onToggleTodo: (String) -> Unit,
     onSetReminder: (String, String?) -> Unit,
-    onAddMoment: (String, List<Uri>) -> Unit,
+    onAddMoment: (String, List<Uri>, String?) -> Unit,
+    onUpload: (Uri) -> Unit,
+    onDownload: (String) -> Unit,
+    onDeleteTransfer: (String) -> Unit,
 ) {
     var tab by remember { mutableIntStateOf(0) }
     Column(modifier = Modifier.fillMaxSize()) {
@@ -235,17 +244,29 @@ private fun HomeScreen(
         TabRow(selectedTabIndex = tab) {
             Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("待办") })
             Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("片刻") })
+            Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("照片") })
         }
-        if (tab == 0) {
-            TodoPane(
+        when (tab) {
+            0 -> TodoPane(
                 todos = todos,
                 busy = busy,
                 onAdd = onAddTodo,
                 onToggle = onToggleTodo,
                 onSetReminder = onSetReminder,
             )
-        } else {
-            MomentPane(moments = moments, busy = busy, onSave = onAddMoment)
+            1 -> MomentPane(
+                moments = moments,
+                transfers = transfers,
+                busy = busy,
+                onSave = onAddMoment,
+            )
+            else -> PhotoPane(
+                transfers = transfers,
+                busy = busy,
+                onUpload = onUpload,
+                onDownload = onDownload,
+                onDelete = onDeleteTransfer,
+            )
         }
     }
 }
@@ -412,11 +433,13 @@ private fun pickReminder(context: android.content.Context, onPicked: (String) ->
 @Composable
 private fun MomentPane(
     moments: List<Moment>,
+    transfers: List<Transfer>,
     busy: Boolean,
-    onSave: (String, List<Uri>) -> Unit,
+    onSave: (String, List<Uri>, String?) -> Unit,
 ) {
     var body by remember { mutableStateOf("") }
     var photos by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var attachedId by remember { mutableStateOf<String?>(null) }
     val picker = rememberLauncherForActivityResult(PickMultipleVisualMedia(4)) { uris ->
         photos = uris.take(4)
     }
@@ -468,6 +491,38 @@ private fun MomentPane(
                     }
                 }
             }
+            if (transfers.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "附上已上传的照片",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    transfers.forEach { transfer ->
+                        TextButton(
+                            onClick = {
+                                attachedId = if (attachedId == transfer.id) null else transfer.id
+                            },
+                            enabled = !busy,
+                        ) {
+                            Text(
+                                if (attachedId == transfer.id) {
+                                    "已附 ${transfer.originalName}"
+                                } else {
+                                    transfer.originalName
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "相册照片留在这台手机。附上已上传的照片后，另一台手机也能打开。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Spacer(modifier = Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedButton(
@@ -481,14 +536,89 @@ private fun MomentPane(
                 Spacer(modifier = Modifier.width(12.dp))
                 Button(
                     onClick = {
-                        onSave(body, photos)
+                        onSave(body, photos, attachedId)
                         body = ""
                         photos = emptyList()
+                        attachedId = null
                     },
-                    enabled = !busy && (body.isNotBlank() || photos.isNotEmpty()),
+                    enabled = !busy && (body.isNotBlank() || photos.isNotEmpty() || attachedId != null),
                 ) {
                     Text("保存")
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhotoPane(
+    transfers: List<Transfer>,
+    busy: Boolean,
+    onUpload: (Uri) -> Unit,
+    onDownload: (String) -> Unit,
+    onDelete: (String) -> Unit,
+) {
+    val picker = rememberLauncherForActivityResult(PickVisualMedia()) { uri ->
+        if (uri != null) {
+            onUpload(uri)
+        }
+    }
+    Column(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(modifier = Modifier.weight(1f)) {
+            if (transfers.isEmpty()) {
+                item {
+                    Text(
+                        text = "还没有上传的照片。选一张后，同一账号再次登录就能看到并下载。",
+                        modifier = Modifier.padding(16.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            items(transfers, key = { it.id }) { transfer ->
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val uri = transfer.localPath?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                        if (uri == null) {
+                            MissingPhoto("未下载")
+                        } else {
+                            Thumb(uri = uri, missingLabel = "照片")
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(text = transfer.originalName)
+                            Text(
+                                text = "${formatSize(transfer.byteSize)} · ${formatWhen(transfer.createdAt)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row {
+                                if (transfer.localPath == null) {
+                                    TextButton(onClick = { onDownload(transfer.id) }, enabled = !busy) {
+                                        Text("下载")
+                                    }
+                                }
+                                TextButton(onClick = { onDelete(transfer.id) }, enabled = !busy) {
+                                    Text("删除")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Row(modifier = Modifier.padding(16.dp)) {
+            Button(
+                onClick = { picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) },
+                enabled = !busy,
+            ) {
+                Text("选照片上传")
             }
         }
     }
@@ -564,6 +694,12 @@ private fun decodeThumb(context: android.content.Context, uri: Uri): ImageBitmap
         BitmapFactory.decodeStream(input, null, options)
     } ?: return null
     return bitmap.asImageBitmap()
+}
+
+private fun formatSize(bytes: Long): String = when {
+    bytes < 1024 -> "$bytes B"
+    bytes < 1024 * 1024 -> "${bytes / 1024} KB"
+    else -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
 }
 
 private fun formatWhen(iso: String): String {

@@ -7,13 +7,18 @@ import app.doublepan.server.web.RequestSizeFilter;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zaxxer.hikari.HikariDataSource;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Map;
 import java.util.UUID;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
@@ -28,21 +33,41 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@ExtendWith(RequiresMysqlCondition.class)
 class PhoneApiTest {
 
-    private static final MysqlTestServer MYSQL = MysqlTestServer.start();
+    private static final MysqlTestServer MYSQL = MysqlTestServer.isAvailable() ? MysqlTestServer.start() : null;
+    private static final Path FILES =
+            Path.of(System.getProperty("java.io.tmpdir"), "doublepan-files-" + UUID.randomUUID());
 
     @DynamicPropertySource
     static void mysqlProperties(DynamicPropertyRegistry registry) {
+        if (MYSQL == null) {
+            throw new IllegalStateException(MysqlTestServer.SKIP_MESSAGE);
+        }
         registry.add("doublepan.mysql.url", MYSQL::jdbcUrl);
         registry.add("doublepan.mysql.username", MYSQL::username);
         registry.add("doublepan.mysql.password", MYSQL::password);
         registry.add("doublepan.bcrypt-strength", () -> "4");
+        registry.add("doublepan.files.dir", () -> FILES.toString());
     }
 
     @AfterAll
-    static void stopMysql() {
-        MYSQL.close();
+    static void stopMysql() throws Exception {
+        if (MYSQL != null) {
+            MYSQL.close();
+        }
+        if (Files.exists(FILES)) {
+            try (var walk = Files.walk(FILES)) {
+                walk.sorted(Comparator.reverseOrder()).forEach(path -> {
+                    try {
+                        Files.deleteIfExists(path);
+                    } catch (Exception exception) {
+                        throw new IllegalStateException(exception);
+                    }
+                });
+            }
+        }
     }
 
     @Autowired
@@ -316,6 +341,147 @@ class PhoneApiTest {
         ResponseEntity<String> upload =
                 rest.exchange("/api/moments", HttpMethod.POST, new HttpEntity<>("file-bytes", multipart), String.class);
         assertThat(upload.getStatusCode()).isEqualTo(HttpStatus.UNSUPPORTED_MEDIA_TYPE);
+    }
+
+    @Test
+    void photoUploadStreamsToDiskAndStaysOnTheAccount() throws Exception {
+        Auth owner = register();
+        Auth other = register();
+        UUID deviceId = UUID.randomUUID();
+        assertThat(send(
+                                HttpMethod.POST,
+                                "/api/devices",
+                                owner.token(),
+                                Map.of("id", deviceId.toString(), "displayName", "Pixel", "platform", "android"))
+                        .getStatusCode())
+                .isEqualTo(HttpStatus.OK);
+
+        byte[] photo = "jpeg-bytes".getBytes(StandardCharsets.UTF_8);
+        ResponseEntity<String> uploaded = upload(owner.token(), deviceId, "shot.jpg", photo);
+        assertThat(uploaded.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        JsonNode created = json.readTree(uploaded.getBody());
+        String transferId = created.get("id").asText();
+        assertThat(created.get("originalName").asText()).isEqualTo("shot.jpg");
+        assertThat(created.get("byteSize").asLong()).isEqualTo(photo.length);
+        assertThat(created.toString()).doesNotContain("diskPath");
+
+        String diskPath = jdbc.sql("SELECT disk_path FROM transfers WHERE id = ?")
+                .param(transferId)
+                .query(String.class)
+                .single();
+        assertThat(diskPath).doesNotContain("/");
+        assertThat(diskPath).doesNotContain("shot");
+        byte[] stored = Files.readAllBytes(FILES.resolve(diskPath));
+        assertThat(stored).isEqualTo(photo);
+
+        JsonNode listed = json.readTree(send(HttpMethod.GET, "/api/transfers", owner.token(), null).getBody());
+        assertThat(listed).hasSize(1);
+        assertThat(listed.get(0).get("id").asText()).isEqualTo(transferId);
+        assertThat(json.readTree(send(HttpMethod.GET, "/api/transfers", other.token(), null).getBody()))
+                .isEmpty();
+
+        HttpHeaders headers = new HttpHeaders();
+        headers.setBearerAuth(owner.token());
+        ResponseEntity<byte[]> downloaded = rest.exchange(
+                "/api/transfers/" + transferId + "/content",
+                HttpMethod.GET,
+                new HttpEntity<>(headers),
+                byte[].class);
+        assertThat(downloaded.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(downloaded.getBody()).isEqualTo(photo);
+        headers.setBearerAuth(other.token());
+        assertThat(rest.exchange(
+                                "/api/transfers/" + transferId + "/content",
+                                HttpMethod.GET,
+                                new HttpEntity<>(headers),
+                                String.class)
+                        .getStatusCode())
+                .isEqualTo(HttpStatus.NOT_FOUND);
+
+        UUID momentId = UUID.randomUUID();
+        UUID assetId = UUID.randomUUID();
+        ResponseEntity<String> moment = send(
+                HttpMethod.POST,
+                "/api/moments",
+                owner.token(),
+                Map.of(
+                        "id",
+                        momentId.toString(),
+                        "deviceId",
+                        deviceId.toString(),
+                        "body",
+                        "uploaded",
+                        "takenAt",
+                        "2026-02-01T00:00:00Z",
+                        "assets",
+                        java.util.List.of(Map.of(
+                                "id",
+                                assetId.toString(),
+                                "clientAssetId",
+                                "up-1",
+                                "mime",
+                                "image/jpeg",
+                                "byteSize",
+                                photo.length,
+                                "transferId",
+                                transferId))));
+        assertThat(moment.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        JsonNode asset = json.readTree(moment.getBody()).get("assets").get(0);
+        assertThat(asset.get("transferId").asText()).isEqualTo(transferId);
+        assertThat(asset.has("diskPath")).isFalse();
+        String assetPath = jdbc.sql("SELECT disk_path FROM moment_assets WHERE id = ?")
+                .param(assetId.toString())
+                .query(String.class)
+                .single();
+        assertThat(assetPath).isEqualTo(diskPath);
+
+        assertThat(send(HttpMethod.DELETE, "/api/transfers/" + transferId, owner.token(), null).getStatusCode())
+                .isEqualTo(HttpStatus.NO_CONTENT);
+        assertThat(json.readTree(send(HttpMethod.GET, "/api/transfers", owner.token(), null).getBody()))
+                .isEmpty();
+        assertThat(Files.exists(FILES.resolve(diskPath))).isFalse();
+        Long leftoverPaths = jdbc.sql(
+                        "SELECT COUNT(*) FROM moment_assets WHERE id = ? AND disk_path IS NOT NULL")
+                .param(assetId.toString())
+                .query(Long.class)
+                .single();
+        assertThat(leftoverPaths).isZero();
+    }
+
+    @Test
+    void photoDirectoryCapRejectsAnotherUpload() throws Exception {
+        Auth owner = register();
+        UUID deviceId = UUID.randomUUID();
+        send(HttpMethod.POST, "/api/devices", owner.token(), Map.of(
+                "id", deviceId.toString(), "displayName", "Pixel", "platform", "android"));
+        Files.createDirectories(FILES);
+        Path pad = FILES.resolve("pad");
+        try (var channel = java.nio.channels.FileChannel.open(
+                pad, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE)) {
+            channel.position(app.doublepan.server.service.FileStore.MAX_DIRECTORY_BYTES - 1);
+            channel.write(java.nio.ByteBuffer.wrap(new byte[] {0}));
+        }
+        ResponseEntity<String> rejected = upload(owner.token(), deviceId, "more.jpg", new byte[] {1, 2, 3});
+        assertThat(rejected.getStatusCode()).isEqualTo(HttpStatus.PAYLOAD_TOO_LARGE);
+        assertThat(rejected.getBody()).contains("1GB");
+        Files.deleteIfExists(pad);
+    }
+
+    private ResponseEntity<String> upload(String token, UUID deviceId, String filename, byte[] photo) {
+        String boundary = "doublepanbound";
+        String body = "--" + boundary + "\r\n"
+                + "Content-Disposition: form-data; name=\"deviceId\"\r\n\r\n"
+                + deviceId + "\r\n--"
+                + boundary + "\r\n"
+                + "Content-Disposition: form-data; name=\"file\"; filename=\"" + filename + "\"\r\n"
+                + "Content-Type: image/jpeg\r\n\r\n"
+                + new String(photo, StandardCharsets.UTF_8)
+                + "\r\n--" + boundary + "--\r\n";
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.parseMediaType("multipart/form-data; boundary=" + boundary));
+        headers.setBearerAuth(token);
+        return rest.exchange(
+                "/api/transfers", HttpMethod.POST, new HttpEntity<>(body.getBytes(StandardCharsets.UTF_8), headers), String.class);
     }
 
     private Auth register() {

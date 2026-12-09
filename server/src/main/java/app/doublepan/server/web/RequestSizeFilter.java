@@ -24,28 +24,47 @@ import org.springframework.web.filter.OncePerRequestFilter;
 public class RequestSizeFilter extends OncePerRequestFilter {
 
     public static final int MAX_BYTES = 256 * 1024;
+    public static final long MAX_UPLOAD_BYTES = 16L * 1024 * 1024 + 64L * 1024;
+    public static final String TEXT_LIMIT = "Request body must not exceed 256KB.";
+    public static final String PHOTO_LIMIT = "Photo must not exceed 16MB.";
 
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
+        boolean photoUpload = isPhotoUpload(request);
         String type = request.getContentType();
-        if (type != null && type.toLowerCase(Locale.ROOT).startsWith("multipart/")) {
+        boolean multipart = type != null && type.toLowerCase(Locale.ROOT).startsWith("multipart/");
+        if (photoUpload) {
+            if (!multipart) {
+                HttpErrors.write(
+                        response,
+                        HttpStatus.UNSUPPORTED_MEDIA_TYPE.value(),
+                        "unsupported_media_type",
+                        "Upload must be multipart/form-data.");
+                return;
+            }
+            if (request.getContentLengthLong() > MAX_UPLOAD_BYTES) {
+                tooLarge(response, PHOTO_LIMIT);
+                return;
+            }
+        } else if (multipart) {
             HttpErrors.write(
                     response,
                     HttpStatus.UNSUPPORTED_MEDIA_TYPE.value(),
                     "unsupported_media_type",
                     "Multipart uploads are not accepted.");
             return;
-        }
-        if (request.getContentLengthLong() > MAX_BYTES) {
-            tooLarge(response);
+        } else if (request.getContentLengthLong() > MAX_BYTES) {
+            tooLarge(response, TEXT_LIMIT);
             return;
         }
+        long limit = photoUpload ? MAX_UPLOAD_BYTES : MAX_BYTES;
+        String limitMessage = photoUpload ? PHOTO_LIMIT : TEXT_LIMIT;
         try {
-            chain.doFilter(new BoundedRequest(request), response);
+            chain.doFilter(new BoundedRequest(request, limit, limitMessage), response);
         } catch (Exception exception) {
             if (!response.isCommitted() && causedByTooLarge(exception)) {
-                tooLarge(response);
+                tooLarge(response, tooLargeMessage(exception, limitMessage));
                 return;
             }
             if (exception instanceof ServletException servletException) {
@@ -61,12 +80,22 @@ public class RequestSizeFilter extends OncePerRequestFilter {
         }
     }
 
-    private static void tooLarge(HttpServletResponse response) throws IOException {
-        HttpErrors.write(
-                response,
-                HttpStatus.PAYLOAD_TOO_LARGE.value(),
-                "payload_too_large",
-                "Request body must not exceed 256KB.");
+    private static boolean isPhotoUpload(HttpServletRequest request) {
+        return "POST".equalsIgnoreCase(request.getMethod()) && "/api/transfers".equals(request.getRequestURI());
+    }
+
+    private static void tooLarge(HttpServletResponse response, String message) throws IOException {
+        HttpErrors.write(response, HttpStatus.PAYLOAD_TOO_LARGE.value(), "payload_too_large", message);
+    }
+
+    private static String tooLargeMessage(Throwable throwable, String fallback) {
+        while (throwable != null) {
+            if (throwable instanceof PayloadTooLargeException tooLarge && tooLarge.getMessage() != null) {
+                return tooLarge.getMessage();
+            }
+            throwable = throwable.getCause();
+        }
+        return fallback;
     }
 
     private static boolean causedByTooLarge(Throwable throwable) {
@@ -81,11 +110,15 @@ public class RequestSizeFilter extends OncePerRequestFilter {
 
     private static final class BoundedRequest extends HttpServletRequestWrapper {
 
+        private final long limit;
+        private final String limitMessage;
         private ServletInputStream stream;
         private BufferedReader reader;
 
-        private BoundedRequest(HttpServletRequest request) {
+        private BoundedRequest(HttpServletRequest request, long limit, String limitMessage) {
             super(request);
+            this.limit = limit;
+            this.limitMessage = limitMessage;
         }
 
         @Override
@@ -94,7 +127,7 @@ public class RequestSizeFilter extends OncePerRequestFilter {
                 throw new IllegalStateException("Reader already used.");
             }
             if (stream == null) {
-                stream = new CountingStream(super.getInputStream());
+                stream = new CountingStream(super.getInputStream(), limit, limitMessage);
             }
             return stream;
         }
@@ -117,10 +150,14 @@ public class RequestSizeFilter extends OncePerRequestFilter {
     private static final class CountingStream extends ServletInputStream {
 
         private final ServletInputStream delegate;
-        private int read;
+        private final long limit;
+        private final String limitMessage;
+        private long read;
 
-        private CountingStream(ServletInputStream delegate) {
+        private CountingStream(ServletInputStream delegate, long limit, String limitMessage) {
             this.delegate = delegate;
+            this.limit = limit;
+            this.limitMessage = limitMessage;
         }
 
         @Override
@@ -143,8 +180,8 @@ public class RequestSizeFilter extends OncePerRequestFilter {
 
         private void count(int count) {
             read += count;
-            if (read > MAX_BYTES) {
-                throw new PayloadTooLargeException();
+            if (read > limit) {
+                throw new PayloadTooLargeException(limitMessage);
             }
         }
 

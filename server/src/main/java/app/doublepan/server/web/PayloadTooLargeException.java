@@ -1,8 +1,12 @@
 package app.doublepan.server.web;
 
-final class PayloadTooLargeException extends RuntimeException {
+public final class PayloadTooLargeException extends RuntimeException {
 
-    PayloadTooLargeException() {
-        super("Request body must not exceed 256KB.");
+    public PayloadTooLargeException(String message) {
+        super(message);
+    }
+
+    public PayloadTooLargeException() {
+        this("Request body must not exceed 256KB.");
     }
 }

@@ -34,14 +34,17 @@ public class MomentService {
 
     public static final long MAX_ASSET_BYTES = 16L * 1024 * 1024;
 
-    private static final Set<String> ASSET_FIELDS = Set.of("id", "deviceId", "clientAssetId", "mime", "byteSize");
+    private static final Set<String> ASSET_FIELDS =
+            Set.of("id", "deviceId", "clientAssetId", "mime", "byteSize", "transferId");
 
     private final JdbcClient jdbc;
     private final DeviceService devices;
+    private final TransferService transfers;
 
-    public MomentService(JdbcClient jdbc, DeviceService devices) {
+    public MomentService(JdbcClient jdbc, DeviceService devices, TransferService transfers) {
         this.jdbc = jdbc;
         this.devices = devices;
+        this.transfers = transfers;
     }
 
     @Transactional
@@ -90,7 +93,13 @@ public class MomentService {
                 ? parseAssets(body, true, deviceId, userId)
                 : loadAssets(List.of(id)).getOrDefault(id, List.of()).stream()
                         .map(asset -> new AssetDraft(
-                                asset.id(), asset.deviceId(), asset.clientAssetId(), asset.mime(), asset.byteSize()))
+                                asset.id(),
+                                asset.deviceId(),
+                                asset.clientAssetId(),
+                                asset.mime(),
+                                asset.byteSize(),
+                                null,
+                                asset.transferId()))
                         .toList();
         jdbc.sql(
                         """
@@ -196,7 +205,16 @@ public class MomentService {
             if (!ids.add(id) || !clientIds.add(clientAssetId)) {
                 throw ApiException.badRequest("Asset ids must be unique within the moment.");
             }
-            assets.add(new AssetDraft(id, deviceId, clientAssetId, mime, byteSize));
+            UUID transferId = Jsons.optionalUuid(asset, "transferId");
+            String diskPath = null;
+            if (transferId != null) {
+                TransferService.OwnedTransfer owned = transfers.requireForUser(userId, transferId);
+                if (!owned.mime().equals(mime) || owned.byteSize() != byteSize) {
+                    throw ApiException.badRequest("Attached photo does not match the upload.");
+                }
+                diskPath = owned.relativeName();
+            }
+            assets.add(new AssetDraft(id, deviceId, clientAssetId, mime, byteSize, diskPath, transferId));
         }
         return assets;
     }
@@ -218,8 +236,8 @@ public class MomentService {
             jdbc.sql(
                             """
                             INSERT INTO moment_assets
-                                (id, moment_id, device_id, client_asset_id, mime, byte_size)
-                            VALUES (?, ?, ?, ?, ?, ?)
+                                (id, moment_id, device_id, client_asset_id, mime, byte_size, disk_path, transfer_id)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                             """)
                     .param(asset.id().toString())
                     .param(momentId.toString())
@@ -227,6 +245,8 @@ public class MomentService {
                     .param(asset.clientAssetId())
                     .param(asset.mime())
                     .param(asset.byteSize())
+                    .param(asset.diskPath())
+                    .param(asset.transferId() == null ? null : asset.transferId().toString())
                     .update();
         }
     }
@@ -238,7 +258,7 @@ public class MomentService {
         }
         String placeholders = String.join(",", momentIds.stream().map(id -> "?").toList());
         var query = jdbc.sql(
-                "SELECT id, moment_id, device_id, client_asset_id, mime, byte_size FROM moment_assets WHERE moment_id IN ("
+                "SELECT id, moment_id, device_id, client_asset_id, mime, byte_size, transfer_id FROM moment_assets WHERE moment_id IN ("
                         + placeholders
                         + ") ORDER BY id");
         for (UUID momentId : momentIds) {
@@ -246,7 +266,8 @@ public class MomentService {
         }
         for (AssetRow row : query.query(MomentService::mapAsset).list()) {
             grouped.computeIfAbsent(row.momentId(), ignored -> new ArrayList<>())
-                    .add(new AssetResponse(row.id(), row.deviceId(), row.clientAssetId(), row.mime(), row.byteSize()));
+                    .add(new AssetResponse(
+                            row.id(), row.deviceId(), row.clientAssetId(), row.mime(), row.byteSize(), row.transferId()));
         }
         return grouped;
     }
@@ -274,7 +295,12 @@ public class MomentService {
             List<AssetDraft> assets) {
         List<AssetResponse> responses = assets.stream()
                 .map(asset -> new AssetResponse(
-                        asset.id(), asset.deviceId(), asset.clientAssetId(), asset.mime(), asset.byteSize()))
+                        asset.id(),
+                        asset.deviceId(),
+                        asset.clientAssetId(),
+                        asset.mime(),
+                        asset.byteSize(),
+                        asset.transferId()))
                 .toList();
         return new MomentResponse(id, deviceId, body, takenAt, updatedAt, deletedAt, responses);
     }
@@ -315,14 +341,30 @@ public class MomentService {
                 UUID.fromString(resultSet.getString("device_id")),
                 resultSet.getString("client_asset_id"),
                 resultSet.getString("mime"),
-                resultSet.getLong("byte_size"));
+                resultSet.getLong("byte_size"),
+                resultSet.getString("transfer_id") == null
+                        ? null
+                        : UUID.fromString(resultSet.getString("transfer_id")));
     }
 
     private record MomentRow(
             UUID id, UUID deviceId, String body, Instant takenAt, Instant updatedAt, Instant deletedAt) {}
 
-    private record AssetDraft(UUID id, UUID deviceId, String clientAssetId, String mime, long byteSize) {}
+    private record AssetDraft(
+            UUID id,
+            UUID deviceId,
+            String clientAssetId,
+            String mime,
+            long byteSize,
+            String diskPath,
+            UUID transferId) {}
 
     private record AssetRow(
-            UUID id, UUID momentId, UUID deviceId, String clientAssetId, String mime, long byteSize) {}
+            UUID id,
+            UUID momentId,
+            UUID deviceId,
+            String clientAssetId,
+            String mime,
+            long byteSize,
+            UUID transferId) {}
 }

@@ -7,6 +7,8 @@ import android.os.Build
 import android.provider.OpenableColumns
 import app.doublepan.reminder.ReminderScheduler
 import app.doublepan.reminder.sameInstant
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.time.Instant
 import java.util.UUID
@@ -36,7 +38,17 @@ class Repository(context: Context) {
     suspend fun moments(): List<Moment> = withContext(Dispatchers.IO) {
         mutex.withLock {
             val userId = sessionStore.read().userId ?: return@withLock emptyList()
-            local.visibleMoments(userId)
+            val files = transferFiles(userId)
+            local.visibleMoments(userId).map { moment ->
+                moment.copy(assets = moment.assets.map { asset -> linkDownloaded(asset, files) })
+            }
+        }
+    }
+
+    suspend fun transfers(): List<Transfer> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val userId = sessionStore.read().userId ?: return@withLock emptyList()
+            local.visibleTransfers(userId)
         }
     }
 
@@ -186,14 +198,12 @@ class Repository(context: Context) {
         return photos to warning
     }
 
-    suspend fun addMoment(body: String, photos: List<PickedPhoto>): String? = withContext(Dispatchers.IO) {
+    suspend fun addMoment(body: String, photos: List<PickedPhoto>, transferId: String? = null): String? =
+        withContext(Dispatchers.IO) {
         mutex.withLock {
             val session = sessionStore.read()
             val userId = session.userId ?: throw AuthExpired()
             val text = body.trim().take(16_000)
-            if (text.isEmpty() && photos.isEmpty()) {
-                throw IllegalArgumentException("写一点文字，或选一张照片。")
-            }
             val now = Instant.now().toString()
             val assets = photos.take(4).map { photo ->
                 Asset(
@@ -203,6 +213,27 @@ class Repository(context: Context) {
                     byteSize = photo.byteSize.coerceIn(0, MAX_PHOTO_BYTES),
                     localUri = photo.uri.toString(),
                 )
+            }.toMutableList()
+            if (!transferId.isNullOrBlank()) {
+                if (!isUuid(transferId)) {
+                    throw IllegalArgumentException("照片编号无法使用。")
+                }
+                val attached = local.findTransfer(userId, transferId)
+                    ?: throw IllegalArgumentException("先上传这张照片。")
+                val file = File(transferDir(userId), attached.id)
+                assets.add(
+                    Asset(
+                        id = UUID.randomUUID().toString(),
+                        clientAssetId = UUID.randomUUID().toString(),
+                        mime = attached.mime,
+                        byteSize = attached.byteSize,
+                        localUri = if (file.isFile) Uri.fromFile(file).toString() else attached.localPath,
+                        transferId = attached.id,
+                    ),
+                )
+            }
+            if (text.isEmpty() && assets.isEmpty()) {
+                throw IllegalArgumentException("写一点文字，或选一张照片。")
             }
             local.upsertMoment(
                 userId,
@@ -219,6 +250,130 @@ class Repository(context: Context) {
                 ),
             )
             syncLocked()
+        }
+        }
+
+    suspend fun uploadPhoto(uri: Uri): String? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val session = sessionStore.read()
+            val token = session.token ?: throw AuthExpired()
+            val userId = session.userId ?: throw AuthExpired()
+            val photo = try {
+                inspect(uri)
+            } catch (_: Exception) {
+                throw IllegalArgumentException("照片读不出来。")
+            }
+            if (photo.byteSize > MAX_PHOTO_BYTES) {
+                throw IllegalArgumentException("照片超过 16MB，没有上传。")
+            }
+            val dir = transferDir(userId)
+            val temp = File(dir, "upload-${UUID.randomUUID()}")
+            try {
+                api.registerDevice(session.baseUrl, token, session.deviceId, deviceName())
+                val uploaded = api.upload(
+                    session.baseUrl,
+                    token,
+                    session.deviceId,
+                    uploadName(displayName(uri), photo.mime),
+                    photo.mime
+                        .replace("\r", "")
+                        .replace("\n", "")
+                        .trim()
+                        .ifBlank { "application/octet-stream" }
+                        .take(255),
+                    photo.byteSize,
+                    {
+                        app.contentResolver.openInputStream(uri) ?: throw IOException("照片读不出来。")
+                    },
+                    temp,
+                )
+                if (!isUuid(uploaded.id)) {
+                    throw IllegalArgumentException("服务器返回了无法识别的内容。")
+                }
+                val dest = File(dir, uploaded.id)
+                if (dest.exists()) {
+                    dest.delete()
+                }
+                if (!temp.renameTo(dest)) {
+                    temp.copyTo(dest, overwrite = true)
+                }
+                local.upsertTransfer(userId, uploaded.copy(localPath = Uri.fromFile(dest).toString()))
+                null
+            } catch (e: ApiException) {
+                if (e.code == 401) {
+                    ReminderScheduler(app).cancelAll(userId)
+                    sessionStore.clearAuth()
+                    throw AuthExpired()
+                }
+                throw e
+            } finally {
+                if (temp.exists()) {
+                    temp.delete()
+                }
+            }
+        }
+    }
+
+    suspend fun downloadTransfer(id: String): String? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val session = sessionStore.read()
+            val token = session.token ?: throw AuthExpired()
+            val userId = session.userId ?: throw AuthExpired()
+            if (!isUuid(id)) {
+                throw IllegalArgumentException("照片编号无法使用。")
+            }
+            val row = local.findTransfer(userId, id) ?: throw IllegalArgumentException("没有这张照片。")
+            val dir = transferDir(userId)
+            val dest = File(dir, id)
+            val temp = File(dir, "download-${UUID.randomUUID()}")
+            try {
+                FileOutputStream(temp).use { output ->
+                    api.download(session.baseUrl, token, id, output)
+                }
+                if (dest.exists()) {
+                    dest.delete()
+                }
+                if (!temp.renameTo(dest)) {
+                    temp.copyTo(dest, overwrite = true)
+                }
+                local.upsertTransfer(userId, row.copy(localPath = Uri.fromFile(dest).toString()))
+                null
+            } catch (e: ApiException) {
+                if (e.code == 401) {
+                    ReminderScheduler(app).cancelAll(userId)
+                    sessionStore.clearAuth()
+                    throw AuthExpired()
+                }
+                throw e
+            } finally {
+                if (temp.exists()) {
+                    temp.delete()
+                }
+            }
+        }
+    }
+
+    suspend fun deleteTransfer(id: String): String? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val session = sessionStore.read()
+            val token = session.token ?: throw AuthExpired()
+            val userId = session.userId ?: throw AuthExpired()
+            if (!isUuid(id)) {
+                throw IllegalArgumentException("照片编号无法使用。")
+            }
+            try {
+                api.deleteTransfer(session.baseUrl, token, id)
+            } catch (e: ApiException) {
+                if (e.code == 401) {
+                    ReminderScheduler(app).cancelAll(userId)
+                    sessionStore.clearAuth()
+                    throw AuthExpired()
+                }
+                throw e
+            }
+            local.deleteTransfer(userId, id)
+            File(transferDir(userId), id).delete()
+            null
         }
     }
 
@@ -260,6 +415,7 @@ class Repository(context: Context) {
             api.registerDevice(session.baseUrl, token, session.deviceId, deviceName())
             val problem = push(session, userId)
             pull(session, userId)
+            refreshTransfers(session, userId)
             return problem
         } catch (e: ApiException) {
             if (e.code == 401) {
@@ -403,6 +559,97 @@ class Repository(context: Context) {
         return if (now.isAfter(prev)) now.toString() else prev.plusMillis(1).toString()
     }
 
+    private fun refreshTransfers(session: Session, userId: String) {
+        val token = session.token ?: throw AuthExpired()
+        val remote = api.listTransfers(session.baseUrl, token)
+        val dir = transferDir(userId)
+        val keep = HashSet<String>()
+        val rows = ArrayList<Transfer>(remote.size)
+        for (row in remote) {
+            if (!isUuid(row.id)) {
+                continue
+            }
+            keep.add(row.id)
+            val file = File(dir, row.id)
+            rows.add(row.copy(localPath = if (file.isFile) Uri.fromFile(file).toString() else null))
+        }
+        dir.listFiles()?.forEach { file ->
+            if (file.isFile && file.name !in keep) {
+                file.delete()
+            }
+        }
+        local.replaceTransfers(userId, rows)
+    }
+
+    private fun linkDownloaded(asset: Asset, files: Map<String, File>): Asset {
+        if (!asset.localUri.isNullOrBlank() || asset.transferId == null) {
+            return asset
+        }
+        val file = files[asset.transferId] ?: return asset
+        return asset.copy(localUri = Uri.fromFile(file).toString())
+    }
+
+    private fun transferFiles(userId: String): Map<String, File> {
+        if (!isUuid(userId)) {
+            return emptyMap()
+        }
+        val files = File(app.filesDir, "transfers/$userId").listFiles() ?: return emptyMap()
+        val map = HashMap<String, File>()
+        for (file in files) {
+            if (file.isFile && isUuid(file.name)) {
+                map[file.name] = file
+            }
+        }
+        return map
+    }
+
+    private fun transferDir(userId: String): File {
+        if (!isUuid(userId)) {
+            throw IllegalArgumentException("账号无法使用。")
+        }
+        return File(app.filesDir, "transfers/$userId").apply { mkdirs() }
+    }
+
+    private fun displayName(uri: Uri): String {
+        var name: String? = null
+        app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (index >= 0 && !cursor.isNull(index)) {
+                    name = cursor.getString(index)
+                }
+            }
+        }
+        return name ?: "photo"
+    }
+
+    private fun uploadName(raw: String, mime: String): String {
+        val base = raw.substringAfterLast('/').substringAfterLast('\\').trim()
+        val safe = buildString {
+            for (ch in base) {
+                if (length >= 200) {
+                    break
+                }
+                if (ch.code in 32..126 && ch != '"' && ch != ';' && ch != '\\') {
+                    append(ch)
+                }
+            }
+        }
+        if (safe.any { it != '.' }) {
+            return safe
+        }
+        val ext = when {
+            mime.contains("png") -> "png"
+            mime.contains("webp") -> "webp"
+            mime.contains("gif") -> "gif"
+            mime.contains("heic") || mime.contains("heif") -> "heic"
+            else -> "jpg"
+        }
+        return "photo.$ext"
+    }
+
+    private fun isUuid(value: String): Boolean = UUID_RE.matches(value)
+
     private fun deviceName(): String {
         val parts = listOf(Build.MANUFACTURER, Build.MODEL)
             .map { it.trim() }
@@ -424,5 +671,8 @@ class Repository(context: Context) {
 
     companion object {
         const val MAX_PHOTO_BYTES = 16L * 1024 * 1024
+        private val UUID_RE = Regex(
+            "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+        )
     }
 }
